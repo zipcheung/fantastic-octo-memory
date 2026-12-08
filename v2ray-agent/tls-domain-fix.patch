@@ -1,0 +1,209 @@
+--- a/install.sh
++++ b/install.sh
+@@ -1,4 +1,6 @@
+ #!/usr/bin/env bash
++# Modified 2026-12-08: validate requested TLS hostname and resolve actual ACME record names.
++# This maintained copy: https://github.com/zipcheung/fantastic-octo-memory/tree/master/v2ray-agent
+ # 检测区
+ # -------------------------------------------------------------
+ # 检查系统
+@@ -589,25 +591,50 @@
+     return 1
+ }
+ 
+-# 读取tls证书详情
++# Verify DNS SAN coverage and the matching private key; filenames are not identity.
++tlsCertificateMatchesDomain() {
++    local certFile=$1 keyFile=$2 requestedHost=${3,,}
++    local certPublicKey keyPublicKey dnsName matched=false
++    [[ -n "${requestedHost}" && -s "${certFile}" && -s "${keyFile}" ]] || return 1
++    while IFS= read -r dnsName; do
++        dnsName=${dnsName,,}
++        if [[ "${dnsName}" == "${requestedHost}" ]] ||
++            [[ "${dnsName}" == \*.* && "${requestedHost}" == *.* && "${requestedHost#*.}" == "${dnsName#*.}" ]]; then
++            matched=true
++            break
++        fi
++    done < <(openssl x509 -in "${certFile}" -noout -ext subjectAltName 2>/dev/null |
++        tr ',' '\n' | sed -n 's/^[[:space:]]*DNS:\([^[:space:]]*\)[[:space:]]*$/\1/p')
++    [[ "${matched}" == true ]] || return 1
++    certPublicKey=$(openssl x509 -in "${certFile}" -pubkey -noout 2>/dev/null) || return 1
++    keyPublicKey=$(openssl pkey -in "${keyFile}" -pubout 2>/dev/null) || return 1
++    [[ -n "${certPublicKey}" && "${certPublicKey}" == "${keyPublicKey}" ]]
++}
++
++# Resolve the ACME primary name from an actual record, including wildcard SANs.
+ readAcmeTLS() {
+-    local readAcmeDomain=
++    local readAcmeDomain="${1:-${domain:-${currentHost:-}}}"
++    local record certName certPath keyPath
+     installedDNSAPIStatus=
+-    if [[ -n "${currentHost}" ]]; then
+-        readAcmeDomain="${currentHost}"
+-    fi
+-
+-    if [[ -n "${domain}" ]]; then
+-        readAcmeDomain="${domain}"
+-    fi
+-
+-    dnsTLSDomain=$(echo "${readAcmeDomain}" | awk -F "." '{$1="";print $0}' | sed 's/^[[:space:]]*//' | sed 's/ /./g')
+-    if [[ -s "$HOME/.acme.sh/${readAcmeDomain}_ecc/${readAcmeDomain}.key" && -s "$HOME/.acme.sh/${readAcmeDomain}_ecc/${readAcmeDomain}.cer" ]]; then
++    acmeTLSCertName=
++    acmeTLSCertPath=
++    dnsTLSDomain=${readAcmeDomain#*.}
++    [[ -n "${readAcmeDomain}" ]] || return 0
++    for record in "$HOME/.acme.sh/${readAcmeDomain}_ecc/${readAcmeDomain}.conf" "$HOME"/.acme.sh/*_ecc/*.conf; do
++        [[ -f "${record}" ]] || continue
++        certName=${record##*/}
++        certName=${certName%.conf}
++        [[ "${record%/*}" == "$HOME/.acme.sh/${certName}_ecc" ]] || continue
++        grep -Fxq "Le_Domain='${certName}'" "${record}" || continue
++        certPath="${record%.conf}.cer"
++        keyPath="${record%.conf}.key"
++        tlsCertificateMatchesDomain "${certPath}" "${keyPath}" "${readAcmeDomain}" || continue
++        acmeTLSCertName=${certName}
++        acmeTLSCertPath=${certPath}
++        [[ "${certName}" == "${readAcmeDomain}" ]] || installedDNSAPIStatus=true
+         return 0
+-    fi
+-    if compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.key" >/dev/null 2>&1 && compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.cer" >/dev/null 2>&1; then
+-        installedDNSAPIStatus=true
+-    fi
++    done
++    return 0
+ }
+ 
+ # 读取默认自定义端口
+@@ -2377,20 +2404,18 @@
+ # 安装TLS
+ installTLS() {
+     echoContent skyBlue "\n进度  $1/${totalProgress} : 申请TLS证书\n"
+-    readAcmeTLS
+     local tlsDomain=${domain}
++    local installedDNSAPIStatus dnsTLSDomain acmeTLSCertName acmeTLSCertPath
++    readAcmeTLS "${tlsDomain}"
+ 
+     # 安装tls
+-    if [[ -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" && -f "/etc/v2ray-agent/tls/${tlsDomain}.key" && -n $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]] || [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
++    if tlsCertificateMatchesDomain "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" "${tlsDomain}" || [[ -n "${acmeTLSCertName}" ]]; then
+         echoContent green " ---> 检测到证书"
+-        renewalTLS
+-
+-        if [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.crt") ]] || [[ -z $(find /etc/v2ray-agent/tls/ -name "${tlsDomain}.key") ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
+-            if [[ "${installedDNSAPIStatus}" == "true" ]]; then
+-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+-            else
+-                sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+-            fi
++        renewalTLS "" "${tlsDomain}" || return 1
++
++        if ! tlsCertificateMatchesDomain "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" "${tlsDomain}"; then
++            [[ -n "${acmeTLSCertName}" ]] || return 1
++            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${acmeTLSCertName}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null || return 1
+ 
+         else
+             if [[ -d "$HOME/.acme.sh/${tlsDomain}_ecc" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.key" && -f "$HOME/.acme.sh/${tlsDomain}_ecc/${tlsDomain}.cer" ]] || [[ "${installedDNSAPIStatus}" == "true" ]]; then
+@@ -2398,8 +2423,8 @@
+                     echoContent yellow " ---> 如未过期或者自定义证书请选择[n]\n"
+                     read -r -p "是否重新安装？[y/n]:" reInstallStatus
+                     if [[ "${reInstallStatus}" == "y" ]]; then
+-                        rm -rf /etc/v2ray-agent/tls/*
+-                        installTLS "$1"
++                        rm -f -- "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key"
++                        installTLS "$1" || return 1
+                     fi
+                 fi
+             fi
+@@ -2417,11 +2442,8 @@
+         customSSLEmail
+         selectAcmeInstallSSL
+ 
+-        if [[ "${installedDNSAPIStatus}" == "true" ]]; then
+-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "*.${dnsTLSDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+-        else
+-            sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${tlsDomain}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null
+-        fi
++        [[ -n "${acmeTLSCertName}" ]] || return 1
++        sudo "$HOME/.acme.sh/acme.sh" --installcert -d "${acmeTLSCertName}" --fullchainpath "/etc/v2ray-agent/tls/${tlsDomain}.crt" --keypath "/etc/v2ray-agent/tls/${tlsDomain}.key" --ecc >/dev/null || return 1
+ 
+         if [[ ! -f "/etc/v2ray-agent/tls/${tlsDomain}.crt" || ! -f "/etc/v2ray-agent/tls/${tlsDomain}.key" ]] || [[ -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.key") || -z $(cat "/etc/v2ray-agent/tls/${tlsDomain}.crt") ]]; then
+             tail -n 10 /etc/v2ray-agent/tls/acme.log
+@@ -2437,16 +2459,21 @@
+                 echoContent red " ---> 邮箱无法通过SSL厂商验证，请重新输入"
+                 echo
+                 customSSLEmail "validate email"
+-                installTLS "$1"
++                installTLS "$1" || return 1
+             else
+-                installTLS "$1"
++                installTLS "$1" || return 1
+             fi
+         fi
+ 
+         echoContent green " ---> TLS生成成功"
+     else
+         echoContent yellow " ---> 未安装acme.sh"
+-        exit 0
++        return 1
++    fi
++    if ! tlsCertificateMatchesDomain "/etc/v2ray-agent/tls/${tlsDomain}.crt" "/etc/v2ray-agent/tls/${tlsDomain}.key" "${tlsDomain}" ||
++        ! openssl x509 -in "/etc/v2ray-agent/tls/${tlsDomain}.crt" -checkend 0 -noout >/dev/null 2>&1; then
++        echoContent red " ---> TLS证书不匹配当前域名、密钥不匹配或已过期"
++        return 1
+     fi
+ }
+ 
+@@ -2681,20 +2708,12 @@
+     if [[ -n $1 ]]; then
+         echoContent skyBlue "\n进度  $1/1 : 更新证书"
+     fi
+-    local domain=${currentHost}
+-    if [[ -z "${currentHost}" && -n "${tlsDomain}" ]]; then
+-        domain=${tlsDomain}
+-    fi
+-    readAcmeTLS
+-
+-    local acmeCertPath=
+-    local acmeInstallDomain="${domain}"
+-    if [[ -s "$HOME/.acme.sh/${domain}_ecc/${domain}.cer" && -s "$HOME/.acme.sh/${domain}_ecc/${domain}.key" ]]; then
+-        acmeCertPath="$HOME/.acme.sh/${domain}_ecc/${domain}.cer"
+-    elif [[ "${installedDNSAPIStatus}" == "true" ]]; then
+-        acmeCertPath=$(compgen -G "$HOME/.acme.sh/*${dnsTLSDomain}_ecc/*${dnsTLSDomain}.cer" | head -n 1)
+-        acmeInstallDomain="*.${dnsTLSDomain}"
+-    fi
++    local domain="${2:-${currentHost:-${tlsDomain:-}}}"
++    local installedDNSAPIStatus dnsTLSDomain acmeTLSCertName acmeTLSCertPath
++    readAcmeTLS "${domain}"
++
++    local acmeCertPath="${acmeTLSCertPath}"
++    local acmeInstallDomain="${acmeTLSCertName}"
+ 
+     if [[ -z "${acmeCertPath}" || ! -s "${acmeCertPath}" ]]; then
+         if [[ -s "/etc/v2ray-agent/tls/${domain}.crt" && -s "/etc/v2ray-agent/tls/${domain}.key" ]]; then
+@@ -2706,7 +2725,7 @@
+     fi
+ 
+     local certPath="/etc/v2ray-agent/tls/${domain}.crt"
+-    if [[ ! -s "${certPath}" ]]; then
++    if ! tlsCertificateMatchesDomain "${certPath}" "/etc/v2ray-agent/tls/${domain}.key" "${domain}"; then
+         certPath=${acmeCertPath}
+     fi
+ 
+@@ -7351,7 +7370,7 @@
+     echoContent skyBlue "\n进度  $1/${totalProgress} : 更新v2ray-agent脚本"
+     local scriptTemp
+     scriptTemp=$(mktemp /etc/v2ray-agent/.install.XXXXXX) || return 1
+-    if ! wget -q -O "${scriptTemp}" "https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh" ||
++    if ! wget -q -O "${scriptTemp}" "https://raw.githubusercontent.com/zipcheung/fantastic-octo-memory/master/v2ray-agent/install.sh" ||
+         [[ ! -s "${scriptTemp}" ]] || ! bash -n "${scriptTemp}"; then
+         rm -f "${scriptTemp}"
+         echoContent red " ---> 脚本下载或校验失败，保留当前版本"
+@@ -7368,7 +7387,7 @@
+     echoContent yellow " ---> 请手动执行[vasma]打开脚本"
+     echoContent green " ---> 当前版本：${version}\n"
+     echoContent yellow "如更新不成功，请手动执行下面命令\n"
+-    echoContent skyBlue "wget -P /root -N --no-check-certificate https://raw.githubusercontent.com/mack-a/v2ray-agent/master/install.sh && chmod 700 /root/install.sh && /root/install.sh"
++    echoContent skyBlue "wget -P /root -N https://raw.githubusercontent.com/zipcheung/fantastic-octo-memory/master/v2ray-agent/install.sh && chmod 700 /root/install.sh && /root/install.sh"
+     echo
+     exit 0
+ }
